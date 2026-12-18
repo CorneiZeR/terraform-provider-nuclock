@@ -20,9 +20,10 @@ import (
 )
 
 var (
-	_ resource.ResourceWithIdentity    = (*integrationResource)(nil)
-	_ resource.ResourceWithImportState = (*integrationResource)(nil)
-	_ resource.ResourceWithConfigure   = (*integrationResource)(nil)
+	_ resource.ResourceWithIdentity        = (*integrationResource)(nil)
+	_ resource.ResourceWithUpgradeIdentity = (*integrationResource)(nil)
+	_ resource.ResourceWithImportState     = (*integrationResource)(nil)
+	_ resource.ResourceWithConfigure       = (*integrationResource)(nil)
 )
 
 type integrationResource struct{ client *nuclock.Client }
@@ -45,10 +46,11 @@ type integrationModel struct {
 	HasWebhookSecret       types.Bool   `tfsdk:"has_webhook_secret"`
 }
 
+// integrationIdentity is the connection's id: the one thing about it an
+// update never changes. A connection is repointed in place (`base_url`,
+// `external_project_id`), and Terraform refuses an identity that moves.
 type integrationIdentity struct {
-	ProjectID         types.String `tfsdk:"project_id"`
-	Kind              types.String `tfsdk:"kind"`
-	ExternalProjectID types.String `tfsdk:"external_project_id"`
+	ID types.String `tfsdk:"id"`
 }
 
 func (r *integrationResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -131,10 +133,35 @@ func (r *integrationResource) Schema(_ context.Context, _ resource.SchemaRequest
 
 func (r *integrationResource) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
 	resp.IdentitySchema = identityschema.Schema{
+		// Version 0 was {project_id, kind, external_project_id}: the last can
+		// change in place, and an apply that repointed a connection failed on
+		// "Unexpected Identity Change".
+		Version: 1,
 		Attributes: map[string]identityschema.Attribute{
-			"project_id":          identityschema.StringAttribute{RequiredForImport: true},
-			"kind":                identityschema.StringAttribute{RequiredForImport: true},
-			"external_project_id": identityschema.StringAttribute{RequiredForImport: true},
+			"id": identityschema.StringAttribute{RequiredForImport: true},
+		},
+	}
+}
+
+// integrationIdentityV0 is the identity 0.1.3 and earlier stored.
+var integrationIdentityV0 = identityschema.Schema{
+	Attributes: map[string]identityschema.Attribute{
+		"project_id":          identityschema.StringAttribute{RequiredForImport: true},
+		"kind":                identityschema.StringAttribute{RequiredForImport: true},
+		"external_project_id": identityschema.StringAttribute{RequiredForImport: true},
+	},
+}
+
+// UpgradeIdentity carries a version 0 identity over. The id is not in it and
+// an upgrade may run with no API to ask, so the new identity is left empty:
+// the next read fills it — an empty identity is not one that changed.
+func (r *integrationResource) UpgradeIdentity(context.Context) map[int64]resource.IdentityUpgrader {
+	return map[int64]resource.IdentityUpgrader{
+		0: {
+			PriorSchema: &integrationIdentityV0,
+			IdentityUpgrader: func(ctx context.Context, _ resource.UpgradeIdentityRequest, resp *resource.UpgradeIdentityResponse) {
+				resp.Diagnostics.Append(resp.Identity.Set(ctx, integrationIdentity{ID: types.StringNull()})...)
+			},
 		},
 	}
 }
@@ -176,9 +203,14 @@ func (r *integrationResource) Create(ctx context.Context, req resource.CreateReq
 	secrets(config, body, true, true)
 	integration, err := r.client.CreateIntegration(ctx, body)
 	if nuclock.HasKey(err, "integration_exists") {
-		resp.Diagnostics.AddError("Connection already exists",
-			"This project is already connected to that target. Import it instead, by its identity: "+
-				"project_id, kind and external_project_id.")
+		detail := "This project is already connected to that target. Import it instead, by its id."
+		existing, lookupErr := r.client.IntegrationOf(ctx,
+			plan.ProjectID.ValueString(), plan.Kind.ValueString(), plan.ExternalProjectID.ValueString())
+		if lookupErr == nil && existing != nil {
+			detail = "This project is already connected to that target, as connection " + existing.ID +
+				". Import it instead: import { id = \"" + existing.ID + "\" }."
+		}
+		resp.Diagnostics.AddError("Connection already exists", detail)
 		return
 	}
 	if err != nil {
@@ -197,6 +229,9 @@ func (r *integrationResource) Read(ctx context.Context, req resource.ReadRequest
 	}
 	integration, err := r.client.GetIntegration(ctx, state.ID.ValueString())
 	if nuclock.IsNotFound(err) {
+		// An identity carried over from version 0 is empty until a read fills
+		// it, and the framework refuses an empty one even with the state gone.
+		resp.Diagnostics.Append(resp.Identity.Set(ctx, integrationIdentity{ID: state.ID})...)
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -241,6 +276,8 @@ func (r *integrationResource) Delete(ctx context.Context, req resource.DeleteReq
 	}
 }
 
+// ImportState takes the id, as `import { id = "…" }` or as
+// `import { identity = { id = "…" } }` — one is the other.
 func (r *integrationResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	id := req.ID
 	if id == "" {
@@ -249,20 +286,14 @@ func (r *integrationResource) ImportState(ctx context.Context, req resource.Impo
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		integration, err := r.client.IntegrationOf(ctx,
-			identity.ProjectID.ValueString(), identity.Kind.ValueString(), identity.ExternalProjectID.ValueString())
-		if err != nil {
-			apiError(&resp.Diagnostics, "look the connection up", err)
-			return
-		}
-		if integration == nil {
-			resp.Diagnostics.AddError("No such connection", "That project has no connection of that kind to that target.")
-			return
-		}
-		id = integration.ID
+		id = identity.ID.ValueString()
+	}
+	if id == "" {
+		resp.Diagnostics.AddError("No connection named", "An import of a connection takes its id.")
+		return
 	}
 	// A connection is never put away: `is_active` is one of its attributes.
-	if req.ID != "" && !importedExists(ctx, &resp.Diagnostics, "connection", "", id, func(ctx context.Context, id string) (bool, error) {
+	if !importedExists(ctx, &resp.Diagnostics, "connection", "", id, func(ctx context.Context, id string) (bool, error) {
 		_, err := r.client.GetIntegration(ctx, id)
 		return true, err
 	}) {
@@ -292,9 +323,5 @@ func integrationState(i *nuclock.Integration, prior integrationModel) integratio
 }
 
 func integrationIdentityOf(i *nuclock.Integration) integrationIdentity {
-	return integrationIdentity{
-		ProjectID:         types.StringValue(i.ProjectID),
-		Kind:              types.StringValue(i.Kind),
-		ExternalProjectID: types.StringValue(i.ExternalProjectID),
-	}
+	return integrationIdentity{ID: types.StringValue(i.ID)}
 }

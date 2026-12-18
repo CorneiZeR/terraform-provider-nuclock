@@ -98,9 +98,8 @@ never stored in the state. The API never hands one back either;
 ## Finding what nobody manages yet
 
 Every resource has an identity over its natural key — a project's
-`key_prefix`, a person's `email`, a seat's `project_id` + `user_id`, a
-connection's `project_id` + `kind` + `external_project_id` — so an existing
-object is imported rather than twinned:
+`key_prefix`, a person's `email`, a seat's `project_id` + `user_id` — so an
+existing object is imported rather than twinned:
 
 ```hcl
 import {
@@ -108,6 +107,11 @@ import {
   identity = { key_prefix = "APO" }
 }
 ```
+
+A connection's identity is its `id`, the one thing about it that never
+changes: a connection is repointed in place (`base_url`,
+`external_project_id`), and Terraform refuses an identity that moves. Creating
+one that already exists is refused with the id to import.
 
 `terraform query` (1.14+) lists projects, people and open seats.
 

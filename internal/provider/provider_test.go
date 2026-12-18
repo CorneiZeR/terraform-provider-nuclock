@@ -9,7 +9,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 var factories = map[string]func() (tfprotov6.ProviderServer, error){
@@ -400,4 +403,96 @@ func TestImportOfAPutAwayObjectIsNamed(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A connection whose repository moves is repointed in place: the same
+// connection, with its history, and an apply that finishes — its identity is
+// the id, which an update never changes.
+func TestAConnectionIsRepointedInPlace(t *testing.T) {
+	fake, server := newFakeAPI(t)
+	connection := func(site, target string) string {
+		return team + fmt.Sprintf(`
+resource "nuclock_integration" "repo" {
+  project_id          = nuclock_project.p.id
+  kind                = "gitlab"
+  base_url            = %q
+  external_project_id = %q
+}
+`, site, target)
+	}
+	var id string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: config(server.URL, connection("https://gitlab.com", "acme/app")),
+				Check: func(s *terraform.State) error {
+					id = s.RootModule().Resources["nuclock_integration.repo"].Primary.ID
+					return nil
+				},
+			},
+			{
+				Config: config(server.URL, connection("https://git.acme.dev", "platform/app")),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("nuclock_integration.repo", plancheck.ResourceActionUpdate),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectIdentityValueMatchesState("nuclock_integration.repo", tfjsonpath.New("id")),
+				},
+				Check: func(s *terraform.State) error {
+					if got := s.RootModule().Resources["nuclock_integration.repo"].Primary.ID; got != id {
+						return fmt.Errorf("connection %s was replaced by %s", id, got)
+					}
+					if i := fake.integrations[id]; i["base_url"] != "https://git.acme.dev" || i["external_project_id"] != "platform/app" {
+						return fmt.Errorf("the server holds %v / %v", i["base_url"], i["external_project_id"])
+					}
+					return nil
+				},
+			},
+			// The next plan reads it back and finds nothing to do.
+			{Config: config(server.URL, connection("https://git.acme.dev", "platform/app")), PlanOnly: true},
+			// Imported by its id, as an id or as an identity, it is the same connection.
+			{
+				Config:           config(server.URL, connection("https://git.acme.dev", "platform/app")),
+				ResourceName:     "nuclock_integration.repo",
+				ImportState:      true,
+				ImportStateKind:  resource.ImportBlockWithID,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("nuclock_integration.repo", plancheck.ResourceActionNoop)}},
+			},
+			{
+				Config:          config(server.URL, connection("https://git.acme.dev", "platform/app")),
+				ResourceName:    "nuclock_integration.repo",
+				ImportState:     true,
+				ImportStateKind: resource.ImportBlockWithResourceIdentity,
+			},
+		},
+	})
+}
+
+// A connection made twice is refused with the id to import, now that the
+// identity is the id and the target alone no longer imports it.
+func TestATwinConnectionNamesTheOneToImport(t *testing.T) {
+	_, server := newFakeAPI(t)
+	twin := func(name string) string {
+		return fmt.Sprintf(`
+resource "nuclock_integration" %q {
+  project_id          = nuclock_project.p.id
+  kind                = "gitlab"
+  base_url            = "https://gitlab.com"
+  external_project_id = "acme/app"
+}
+`, name)
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: config(server.URL, team+twin("repo"))},
+			{
+				Config:      config(server.URL, team+twin("repo")+twin("again")),
+				ExpectError: regexp.MustCompile(`Connection already exists[\s\S]*import \{ id = "integration-\d+" \}`),
+			},
+		},
+	})
 }

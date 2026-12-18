@@ -188,7 +188,23 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(w, 200, s)
 
+	case r.URL.Path == "/v1/project/integrations" && r.Method == http.MethodGet:
+		rows := []map[string]any{}
+		for id, i := range f.integrations {
+			if i["project_id"] == query.Get("project_id") && i["kind"] == query.Get("kind") &&
+				i["external_project_id"] == query.Get("external_project_id") {
+				rows = append(rows, f.integrationOut(id))
+			}
+		}
+		answer(w, 200, rows)
 	case r.URL.Path == "/v1/project/integrations" && r.Method == http.MethodPost:
+		for _, i := range f.integrations {
+			if i["project_id"] == body["project_id"] && i["kind"] == body["kind"] &&
+				i["external_project_id"] == body["external_project_id"] {
+				refusal(w, 409, "integration_exists", "Already connected")
+				return
+			}
+		}
 		id := f.id("integration")
 		i := map[string]any{"id": id, "is_active": true, "account": ""}
 		for k, v := range body {
