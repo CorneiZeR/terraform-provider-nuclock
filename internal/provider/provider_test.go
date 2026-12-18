@@ -491,7 +491,7 @@ resource "nuclock_integration" %q {
 			{Config: config(server.URL, team+twin("repo"))},
 			{
 				Config:      config(server.URL, team+twin("repo")+twin("again")),
-				ExpectError: regexp.MustCompile(`Connection already exists[\s\S]*import \{ id = "integration-\d+" \}`),
+				ExpectError: regexp.MustCompile(`Connection already exists[\s\S]*import \{\s+to = <this resource's address>\s+id = "integration-\d+"\s+\}`),
 			},
 		},
 	})

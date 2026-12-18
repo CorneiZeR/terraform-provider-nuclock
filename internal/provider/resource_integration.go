@@ -208,7 +208,8 @@ func (r *integrationResource) Create(ctx context.Context, req resource.CreateReq
 			plan.ProjectID.ValueString(), plan.Kind.ValueString(), plan.ExternalProjectID.ValueString())
 		if lookupErr == nil && existing != nil {
 			detail = "This project is already connected to that target, as connection " + existing.ID +
-				". Import it instead: import { id = \"" + existing.ID + "\" }."
+				". Import it instead of creating it:\n\n" +
+				"import {\n  to = <this resource's address>\n  id = \"" + existing.ID + "\"\n}"
 		}
 		resp.Diagnostics.AddError("Connection already exists", detail)
 		return
